@@ -18,6 +18,8 @@
 #define PORT 8888
 #endif
 
+#define HTTPSERVER_BUFFER_MAX (1024 * 1024)
+
 void httpserver_start_server(struct httpserver *server) {
   server->server = (struct csocket_server) {
     .port = PORT
@@ -124,6 +126,12 @@ static void *listen_messages(void *args) {
   char payload[TCPLIMITS_PACKET_SIZE];
   int payload_size = 0;
 
+  /* INFO: A request and its body reach the server in as many packets as TCP
+             decides, so bytes are buffered until one request can be parsed. */
+  char *buffer = NULL;
+  size_t buffer_length = 0;
+  size_t buffer_capacity = 0;
+
   while ((payload_size = csocket_server_recv(&client, payload, TCPLIMITS_PACKET_SIZE)) > 0) {
     printf("[httpserver]: Received message from socket.\n - Socket: %u\n - Socket index: %d\n - Payload size: %d\n", csocket_server_client_get_id(&client), socket_index, payload_size);
 
@@ -140,27 +148,70 @@ static void *listen_messages(void *args) {
       continue;
     }
 
-    struct httpparser_request request;
-    struct httpparser_header headers[10];
-    httpparser_init_request(&request, headers, 10);
+    if (buffer_capacity < buffer_length + (size_t)payload_size) {
+      if (buffer_length + (size_t)payload_size > HTTPSERVER_BUFFER_MAX) {
+        printf("[httpserver]: Request exceeds the accepted size.\n - Socket: %u\n", csocket_server_client_get_id(&client));
 
-    if (httpparser_parse_request(&request, payload, payload_size) != 0) {
-      httpparser_free_request(&request);
+        goto invalid_request;
+      }
 
-      printf("[httpparser]: Failed to parse request.\n - Socket: %d\n", csocket_server_client_get_id(&client));
+      buffer_capacity = buffer_length + (size_t)payload_size;
 
-      goto invalid_request;
+      buffer = realloc(buffer, buffer_capacity + 1);
+      if (buffer == NULL) goto invalid_request;
     }
 
-    connection_data->callback(&client, socket_index, &request);
+    memcpy(buffer + buffer_length, payload, (size_t)payload_size);
+    buffer_length += (size_t)payload_size;
+    buffer[buffer_length] = '\0';
 
-    httpparser_free_request(&request);
+    size_t offset = 0;
+    while (offset < buffer_length) {
+      struct httpparser_request request;
+      struct httpparser_header headers[10];
+      httpparser_init_request(&request, headers, 10);
+
+      int result = httpparser_parse_request(&request, buffer + offset, (int)(buffer_length - offset));
+      if (result == 1) {
+        httpparser_free_request(&request);
+
+        break;
+      }
+
+      if (result != 0) {
+        size_t i = offset;
+        httpparser_free_request(&request);
+
+        printf("[httpparser]: Failed to parse request.\n - Socket: %d\n", csocket_server_client_get_id(&client));
+        printf(" - Payload bytes:");
+        while (i < buffer_length) {
+          printf(" %02x", (unsigned char)buffer[i]);
+          i++;
+        }
+        printf("\n");
+
+        goto invalid_request;
+      }
+
+      connection_data->callback(&client, socket_index, &request);
+
+      offset += request.consumed;
+      httpparser_free_request(&request);
+    }
+
+    if (offset > 0) {
+      memmove(buffer, buffer + offset, buffer_length - offset);
+      buffer_length -= offset;
+      buffer[buffer_length] = '\0';
+    }
   }
 
   if (payload_size == -1)
     perror("[httpserver]: recv failed");
 
   disconnect: {
+    frequenc_unsafe_free(buffer);
+
     connection_data->disconnect_callback(&client, socket_index);
 
     httpserver_disconnect_client(server, &client, socket_index);
