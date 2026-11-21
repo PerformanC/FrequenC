@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include <limits.h>
 
 #include "libtstr.h"
 
@@ -15,6 +16,8 @@ void httpparser_init_request(struct httpparser_request *http_request, struct htt
   http_request->headers_max_length = length;
   http_request->headers = buffer;
   http_request->body = NULL;
+  http_request->body_length = 0;
+  http_request->consumed = 0;
 }
 
 static int _httpparser_check_method(const char *method) {
@@ -37,12 +40,12 @@ int httpparser_parse_request(struct httpparser_request *http_request, const char
   struct tstr_string_token headers_end;
   tstr_find_between(&headers_end, request, NULL, 0, "\r\n\r\n", 0);
 
-  if (headers_end.end == 0) return -1;
+  if (headers_end.end == 0) return 1;
 
   struct tstr_string_token method_token;
   tstr_find_between(&method_token, request, NULL, 0, " ", 0);
 
-  if (method_token.end == 0) return -1;
+  if (method_token.end == 0 || method_token.end >= (int)sizeof(http_request->method)) return -1;
 
   frequenc_fast_copy(request, http_request->method, (size_t)method_token.end);
 
@@ -60,6 +63,7 @@ int httpparser_parse_request(struct httpparser_request *http_request, const char
   tstr_find_between(&version_token, request, NULL, path_token.end + 1 + (int)sizeof("HTTP/") - 1, "\r\n", 0);
 
   if (version_token.end == 0) return -1;
+  if (version_token.end - version_token.start >= (int)sizeof(http_request->version)) return -1;
 
   frequenc_fast_copy(request + version_token.start, http_request->version, (size_t)(version_token.end - version_token.start));
 
@@ -83,6 +87,9 @@ int httpparser_parse_request(struct httpparser_request *http_request, const char
     int key_length = header_name.end - header_name.start;
     int value_length = header.end - header_name.end - 2;
 
+    if (key_length >= (int)sizeof(http_request->headers[http_request->headers_length].key)) key_length = (int)sizeof(http_request->headers[http_request->headers_length].key) - 1;
+    if (value_length >= (int)sizeof(http_request->headers[http_request->headers_length].value)) value_length = (int)sizeof(http_request->headers[http_request->headers_length].value) - 1;
+
     frequenc_fast_copy(request + header_name.start, http_request->headers[http_request->headers_length].key, (size_t)key_length);
     _httpparser_to_lower_case(http_request->headers[http_request->headers_length].key);
     frequenc_fast_copy(request + header_name.end + 2, http_request->headers[http_request->headers_length].value, (size_t)value_length);
@@ -97,47 +104,95 @@ int httpparser_parse_request(struct httpparser_request *http_request, const char
 
   struct httpparser_header *transfer_encoding_header = httpparser_get_header(http_request, "transfer-encoding");
 
-  if (content_length > 0 || transfer_encoding_header != NULL) {
-    struct httpparser_header *content_type_header = httpparser_get_header(http_request, "content-type");
-    if (content_type_header == NULL) return -1;
+  if (content_length < 0) return -1;
 
-    if (transfer_encoding_header != NULL && strcmp(transfer_encoding_header->value, "chunked") == 0) {
-      const char *body_and_length = request + headers_end.end + 4;
+  int position = headers_end.end + 4;
+  int chunked = transfer_encoding_header != NULL && strcmp(transfer_encoding_header->value, "chunked") == 0;
 
-      struct tstr_string_token chunk_size;
-      tstr_find_between(&chunk_size, body_and_length, NULL, 0, "\r\n", 0);
+  if (content_length == 0 && chunked == 0) {
+    http_request->consumed = (size_t)position;
 
-      if (chunk_size.end == 0) return -1;
-
-      char chunk_size_str[5];
-      frequenc_fast_copy(body_and_length, chunk_size_str, (size_t)chunk_size.end);
-
-      http_request->chunk_length = (int)strtol(chunk_size_str, NULL, 16);
-
-      int requested_length = (request_length + headers_end.end - 4) - chunk_size.end - 2;
-
-      if (requested_length > http_request->chunk_length) requested_length = http_request->chunk_length;
-
-      http_request->body_length = (size_t)requested_length;
-      http_request->body = frequenc_safe_malloc((size_t)requested_length * sizeof(char));
-      frequenc_unsafe_fast_copy(body_and_length + chunk_size.end + 2, http_request->body, (size_t)requested_length);
-
-      /* TODO: Implement chunk handling */
-      http_request->finished = http_request->body_length == (size_t)http_request->chunk_length;
-    } else {
-      if ((request_length - headers_end.end - 4) != content_length) return -1;
-
-      http_request->body = frequenc_safe_malloc((size_t)content_length * sizeof(char));
-      frequenc_unsafe_fast_copy(request + headers_end.end + 4, http_request->body, (size_t)content_length);
-
-      http_request->body_length = (size_t)content_length;
-      http_request->finished = true;
-    }
-  } else {
-    if (content_length > 0) return -1;
+    return 0;
   }
 
+  if (httpparser_get_header(http_request, "content-type") == NULL) return -1;
+
+  if (chunked == 0) {
+    if (request_length - position < content_length) return 1;
+
+    http_request->body = frequenc_safe_malloc((size_t)content_length);
+    frequenc_unsafe_fast_copy(request + position, http_request->body, (size_t)content_length);
+    http_request->body_length = (size_t)content_length;
+    http_request->consumed = (size_t)(position + content_length);
+
+    return 0;
+  }
+
+  http_request->body = frequenc_safe_malloc((size_t)(request_length - position) + 1);
+  size_t body_length = 0;
+  int scan = position;
+  int result = 0;
+
+  while (1) {
+    struct tstr_string_token chunk_size;
+    tstr_find_between(&chunk_size, request, NULL, scan, "\r\n", 0);
+
+    if (chunk_size.end == 0) {
+      result = 1;
+
+      goto failed;
+    }
+
+    if (chunk_size.end - chunk_size.start >= 16) {
+      result = -1;
+
+      goto failed;
+    }
+
+    char *end;
+    long chunk_length = strtol(request + chunk_size.start, &end, 16);
+    int data = chunk_size.end + 2;
+
+    if (end == request + chunk_size.start || chunk_length < 0 || chunk_length > INT_MAX) {
+      result = -1;
+
+      goto failed;
+    }
+
+    if (chunk_length > request_length - data - 2) {
+      result = 1;
+
+      goto failed;
+    }
+
+    if (request[data + chunk_length] != '\r' || request[data + chunk_length + 1] != '\n') {
+      result = -1;
+
+      goto failed;
+    }
+
+    if (chunk_length == 0) {
+      scan = data + 2;
+
+      break;
+    }
+
+    frequenc_unsafe_fast_copy(request + data, http_request->body + body_length, (size_t)chunk_length);
+
+    body_length += (size_t)chunk_length;
+    scan = data + (int)chunk_length + 2;
+  }
+
+  http_request->body_length = body_length;
+  http_request->consumed = (size_t)scan;
+
   return 0;
+
+  failed:
+  frequenc_safe_free(http_request->body);
+  http_request->body = NULL;
+
+  return result;
 }
 
 void httpparser_free_request(struct httpparser_request *http_request) {
@@ -151,6 +206,9 @@ void httpparser_init_response(struct httpparser_response *http_response, struct 
   http_response->headers_max_length = length;
   http_response->headers = buffer;
   http_response->body = NULL;
+  http_response->body_length = 0;
+  http_response->chunked = 0;
+  http_response->consumed = 0;
 }
 
 static struct httpparser_header *_httpparser_get_response_header(struct httpparser_response *http_request, const char *key) {
@@ -165,11 +223,11 @@ static struct httpparser_header *_httpparser_get_response_header(struct httppars
   return NULL;
 }
 
-int httpparser_parse_response(struct httpparser_response *http_response, const char *request, int request_length) {
+int httpparser_parse_response(struct httpparser_response *http_response, const char *request) {
   struct tstr_string_token headers_end;
   tstr_find_between(&headers_end, request, NULL, 0, "\r\n\r\n", 0);
 
-  if (headers_end.end == 0) return -1;
+  if (headers_end.end == 0) return 1;
 
   struct tstr_string_token version;
   tstr_find_between(&version, request, "HTTP/", 0, " ", 0);
@@ -204,6 +262,8 @@ int httpparser_parse_response(struct httpparser_response *http_response, const c
   };
 
   while (1) {
+    if (last_header.end + 2 > headers_end.end) break;
+
     struct tstr_string_token header;
     tstr_find_between(&header, request, NULL, last_header.end + 2, "\r\n", 0);
 
@@ -214,6 +274,10 @@ int httpparser_parse_response(struct httpparser_response *http_response, const c
 
     int key_length = header_name.end - header_name.start;
     int value_length = header.end - header_name.end - 2;
+
+    if (key_length < 0 || value_length < 0) return -1;
+    if (key_length >= (int)sizeof(http_response->headers[i].key)) key_length = (int)sizeof(http_response->headers[i].key) - 1;
+    if (value_length >= (int)sizeof(http_response->headers[i].value)) value_length = (int)sizeof(http_response->headers[i].value) - 1;
 
     frequenc_fast_copy(request + header_name.start, http_response->headers[i].key, (size_t)key_length);
     _httpparser_to_lower_case(http_response->headers[i].key);
@@ -226,44 +290,17 @@ int httpparser_parse_response(struct httpparser_response *http_response, const c
 
     i++;
 
-    if ((header.start == 0 || header.end == 0) || header.end == headers_end.end || i >= http_response->headers_max_length) break;
+    if (i >= http_response->headers_max_length) break;
   }
 
   http_response->headers_length = i;
 
   struct httpparser_header *transfer_encoding_header = _httpparser_get_response_header(http_response, "transfer-encoding");
 
-  if (transfer_encoding_header != NULL && strcmp(transfer_encoding_header->value, "chunked") == 0) {
-    const char *body_and_length = request + headers_end.end + 4;
-
-    struct tstr_string_token chunk_size;
-    tstr_find_between(&chunk_size, body_and_length, NULL, 0, "\r\n", 0);
-
-    if (chunk_size.end == 0) return -1;
-
-    char chunk_size_str[5];
-    frequenc_fast_copy(body_and_length, chunk_size_str, (size_t)chunk_size.end);
-
-    http_response->chunk_length = (int)strtol(chunk_size_str, NULL, 16);
-    http_response->body = frequenc_safe_malloc((size_t)http_response->chunk_length * sizeof(char));
-    http_response->body_length = (size_t)(request_length - (headers_end.end + 4) - (chunk_size.end + 2));
-    frequenc_unsafe_fast_copy(body_and_length + chunk_size.end + 2, http_response->body, http_response->body_length);
-    http_response->finished = 0;
-  } else {
-    http_response->body_length = (size_t)(request_length - (headers_end.end + 4));
-
-    if (http_response->body_length != (size_t)content_length) {
-      frequenc_unsafe_free(http_response->body);
-
-      return -1;
-    }
-
-    http_response->body = frequenc_safe_malloc((size_t)content_length * sizeof(char));
-    frequenc_unsafe_fast_copy(request + headers_end.end + 4, http_response->body, (size_t)(request_length - headers_end.end - 4));
-
-    http_response->body_length = (size_t)content_length;
-    http_response->finished = 1;
-  }
+  http_response->chunked = transfer_encoding_header != NULL && strcmp(transfer_encoding_header->value, "chunked") == 0;
+  http_response->chunk_length = content_length;
+  http_response->finished = http_response->chunked == 0 && content_length == 0;
+  http_response->consumed = (size_t)(headers_end.end + 4);
 
   return 0;
 }

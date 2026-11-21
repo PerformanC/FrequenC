@@ -28,10 +28,19 @@ struct httpclient_response {
   size_t body_length;
   int finished;
   int chunk_length;
+  int chunked;
+  size_t consumed;
+  char *carry;
+  size_t carry_length;
+  size_t carry_position;
   struct csocket_client connection;
 };
 
+int httpclient_open(struct httpclient_request_params *request, struct httpclient_response *http_response);
+
 int httpclient_request(struct httpclient_request_params *request, struct httpclient_response *http_response);
+
+long httpclient_read(struct httpclient_response *http_response, char *dest, size_t count);
 
 void httpclient_shutdown(struct httpclient_response *response);
 

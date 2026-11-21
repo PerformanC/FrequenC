@@ -63,8 +63,52 @@ static void _httpclient_build_request(struct httpclient_request_params *request,
   response->length = length - 1;
 }
 
-int httpclient_request(struct httpclient_request_params *request, struct httpclient_response *http_response) {
+static long _httpclient_recv(struct httpclient_response *http_response, char *dest, size_t count) {
+  if (http_response->carry_position < http_response->carry_length) {
+    size_t take = http_response->carry_length - http_response->carry_position;
+    if (take > count) take = count;
+
+    memcpy(dest, http_response->carry + http_response->carry_position, take);
+    http_response->carry_position += take;
+
+    return (long)take;
+  }
+
+  return csocket_client_recv(&http_response->connection, dest, count);
+}
+
+static long _httpclient_chunk_size(struct httpclient_response *http_response) {
+  char byte = 0;
+  char size_str[32];
+  int i = 0;
+
+  if (_httpclient_recv(http_response, &byte, 1) != 1) return -1;
+  if (byte == '\r') {
+    if (_httpclient_recv(http_response, &byte, 1) != 1 || byte != '\n') return -1;
+    if (_httpclient_recv(http_response, &byte, 1) != 1) return -1;
+  }
+
+  while (byte != '\r') {
+    if (i >= (int)sizeof(size_str) - 1) return -1;
+    size_str[i++] = byte;
+    if (_httpclient_recv(http_response, &byte, 1) != 1) return -1;
+  }
+
+  size_str[i] = '\0';
+
+  if (_httpclient_recv(http_response, &byte, 1) != 1 || byte != '\n') return -1;
+
+  char *end;
+  long size = strtol(size_str, &end, 16);
+  if (end == size_str || size < 0) return -1;
+
+  return size;
+}
+
+int httpclient_open(struct httpclient_request_params *request, struct httpclient_response *http_response) {
   pcll_init_ssl_library();
+
+  memset(http_response, 0, sizeof(*http_response));
 
   int ret = csocket_client_init(&http_response->connection, request->secure, request->host, request->port);
   if (ret == CSOCKET_CLIENT_ERROR) {
@@ -77,6 +121,7 @@ int httpclient_request(struct httpclient_request_params *request, struct httpcli
   _httpclient_build_request(request, &http_request);
 
   ret = csocket_client_send(&http_response->connection, http_request.string, http_request.length);
+  frequenc_unsafe_free(http_request.string);
   if (ret == CSOCKET_CLIENT_ERROR) {
     csocket_client_close(&http_response->connection);
 
@@ -84,106 +129,135 @@ int httpclient_request(struct httpclient_request_params *request, struct httpcli
 
     return -1;
   }
-  frequenc_unsafe_free(http_request.string);
+
+  struct httpparser_header *headers = frequenc_safe_malloc(64 * sizeof(struct httpparser_header));
+  httpparser_init_response((struct httpparser_response *)http_response, headers, 64);
+
+  size_t header_cap = 65536;
+  char *header_buf = frequenc_safe_malloc(header_cap + 1);
+  size_t header_len = 0;
+
+  while (1) {
+    size_t space = header_cap - header_len;
+    if (space == 0) {
+      printf("[https-client]: Response headers too large.\n");
+
+      goto fail;
+    }
+
+    long len = csocket_client_recv(&http_response->connection, header_buf + header_len, space > TCPLIMITS_PACKET_SIZE ? TCPLIMITS_PACKET_SIZE : space);
+    if (len == CSOCKET_CLIENT_ERROR) {
+      perror("[https-client]: Failed to receive HTTP response");
+
+      goto fail;
+    }
+
+    header_len += (size_t)len;
+    header_buf[header_len] = '\0';
+
+    int result = httpparser_parse_response((struct httpparser_response *)http_response, header_buf);
+    if (result == 1 && len > 0) continue;
+
+    int unframed = result == 0 && http_response->chunked == 0 && http_response->chunk_length == 0 && header_len > http_response->consumed;
+    if (result != 0 || unframed) {
+      if (unframed) printf("[https-client]: Response body has no length.\n");
+      else printf("[https-client]: Failed to parse HTTP response.\n");
+
+      goto fail;
+    }
+
+    break;
+  }
+
+  if (header_len > http_response->consumed) {
+    http_response->carry_length = header_len - http_response->consumed;
+    http_response->carry = frequenc_safe_malloc(http_response->carry_length);
+    memcpy(http_response->carry, header_buf + http_response->consumed, http_response->carry_length);
+  }
+  frequenc_unsafe_free(header_buf);
+  http_response->consumed = 0;
+
+  return 0;
+
+  fail:
+  frequenc_unsafe_free(header_buf);
+  httpclient_free(http_response);
+  httpclient_shutdown(http_response);
+
+  return -1;
+}
+
+long httpclient_read(struct httpclient_response *http_response, char *dest, size_t count) {
+  size_t done = 0;
+
+  while (done < count && http_response->finished == 0) {
+    if (http_response->chunked == 1 && http_response->chunk_length == 0) {
+      long size = _httpclient_chunk_size(http_response);
+      if (size <= 0) {
+        http_response->finished = 1;
+
+        return (size == 0 || done > 0) ? (long)done : -1;
+      }
+
+      http_response->chunk_length = (int)size;
+    }
+
+    size_t want = count - done;
+    if (http_response->chunk_length >= 0 && (size_t)http_response->chunk_length < want) want = (size_t)http_response->chunk_length;
+
+    long got = _httpclient_recv(http_response, dest + done, want);
+    if (got <= 0) {
+      http_response->finished = 1;
+
+      return done > 0 ? (long)done : (got == 0 ? 0 : -1);
+    }
+
+    done += (size_t)got;
+
+    if (http_response->chunk_length >= 0) {
+      http_response->chunk_length -= (int)got;
+      if (http_response->chunk_length == 0 && http_response->chunked == 0) http_response->finished = 1;
+    }
+  }
+
+  return (long)done;
+}
+
+int httpclient_request(struct httpclient_request_params *request, struct httpclient_response *http_response) {
+  if (httpclient_open(request, http_response) != 0) return -1;
 
   char packet[TCPLIMITS_PACKET_SIZE];
 
-  long len = csocket_client_recv(&http_response->connection, packet, TCPLIMITS_PACKET_SIZE);
-  if (len == CSOCKET_CLIENT_ERROR) {
-    csocket_client_close(&http_response->connection);
+  while (http_response->finished == 0) {
+    long got = httpclient_read(http_response, packet, TCPLIMITS_PACKET_SIZE);
+    if (got < 0) {
+      perror("[https-client]: Failed to receive HTTP response");
 
-    perror("[https-client]: Failed to receive HTTP response");
+      goto fail;
+    }
 
-    return -1;
-  }
+    if (got == 0) break;
 
-  struct httpparser_header headers[30];
-  httpparser_init_response((struct httpparser_response *)http_response, headers, 30);
-
-  if (httpparser_parse_response((struct httpparser_response *)http_response, packet, (int)len) == -1) {
-    csocket_client_close(&http_response->connection);
-
-    printf("[https-client]: Failed to parse HTTP response.\n");
-
-    return -1;
-  }
-
-  if (http_response->finished == 0) {
-    long chunk_size_left = (long)((size_t)http_response->chunk_length - http_response->body_length);
-    
-    read_chunk:
-
-    http_response->body = realloc(http_response->body, http_response->body_length + (size_t)chunk_size_left + 1);
-
-    if (http_response->body == NULL) {
-      csocket_client_close(&http_response->connection);
-
+    char *body = realloc(http_response->body, http_response->body_length + (size_t)got + 1);
+    if (body == NULL) {
       perror("[https-client]: Failed to allocate memory for response");
 
-      return -1;
+      goto fail;
     }
 
-    while (chunk_size_left > 0) {
-      len = csocket_client_recv(&http_response->connection, packet, (size_t)(chunk_size_left > TCPLIMITS_PACKET_SIZE ? TCPLIMITS_PACKET_SIZE : chunk_size_left));
-      if (len == CSOCKET_CLIENT_ERROR) {
-        csocket_client_close(&http_response->connection);
-
-        perror("[https-client]: Failed to receive HTTP response");
-
-        return -1;
-      }
-
-      tstr_append(http_response->body, packet, &http_response->body_length, (int)len);
-      chunk_size_left -= len;
-
-      if (chunk_size_left == 0) break;
-    }
-
-    len = csocket_client_recv(&http_response->connection, packet, 2);
-    if (len == CSOCKET_CLIENT_ERROR) {
-      csocket_client_close(&http_response->connection);
-
-      perror("[https-client]: Failed to receive HTTP response");
-
-      return -1;
-    }
-
-    char chunk_size_str[5];
-    int i = 0;
-    while (1) {
-      len = csocket_client_recv(&http_response->connection, packet, 1);
-      if (len == CSOCKET_CLIENT_ERROR) {
-        csocket_client_close(&http_response->connection);
-
-        perror("[https-client]: Failed to receive HTTP response");
-
-        return -1;
-      }
-
-      if (packet[0] == '\r') break;
-
-      chunk_size_str[i] = packet[0];
-      i++;
-    }
-
-    chunk_size_str[i] = '\0';
-
-    chunk_size_left = strtol(chunk_size_str, NULL, 16);
-    if (chunk_size_left == 0) return 0;
-
-    len = csocket_client_recv(&http_response->connection, packet, 1);
-    if (len == CSOCKET_CLIENT_ERROR) {
-      csocket_client_close(&http_response->connection);
-
-      perror("[https-client]: Failed to receive HTTP response");
-
-      return -1;
-    }
-
-    goto read_chunk;
+    http_response->body = body;
+    memcpy(http_response->body + http_response->body_length, packet, (size_t)got);
+    http_response->body_length += (size_t)got;
+    http_response->body[http_response->body_length] = '\0';
   }
 
   return 0;
+
+  fail:
+  httpclient_free(http_response);
+  httpclient_shutdown(http_response);
+
+  return -1;
 }
 
 void httpclient_shutdown(struct httpclient_response *response) {
@@ -192,4 +266,9 @@ void httpclient_shutdown(struct httpclient_response *response) {
 
 void httpclient_free(struct httpclient_response *response) {
   frequenc_safe_free(response->body);
+  response->body = NULL;
+  frequenc_safe_free(response->headers);
+  response->headers = NULL;
+  frequenc_safe_free(response->carry);
+  response->carry = NULL;
 }

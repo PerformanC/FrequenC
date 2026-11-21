@@ -19,9 +19,7 @@ struct httpparser_request {
   struct httpparser_header *headers;
   char *body;
   size_t body_length;
-  int chunk_length;
-  /* TODO: Implement chunk handling */
-  bool finished;
+  size_t consumed;
 };
 
 struct httpparser_response {
@@ -35,6 +33,8 @@ struct httpparser_response {
   size_t body_length;
   int finished;
   int chunk_length;
+  int chunked;
+  size_t consumed;
 };
 
 void httpparser_init_request(struct httpparser_request *httpRequest, struct httpparser_header *buffer, int length);
@@ -45,7 +45,7 @@ void httpparser_free_request(struct httpparser_request *httpRequest);
 
 void httpparser_init_response(struct httpparser_response *httpResponse, struct httpparser_header *buffer, int length);
 
-int httpparser_parse_response(struct httpparser_response *http_response, const char *request, int request_length);
+int httpparser_parse_response(struct httpparser_response *http_response, const char *request);
 
 struct httpparser_header *httpparser_get_header(struct httpparser_request *httpRequest, const char *key);
 
