@@ -157,8 +157,10 @@ static void *listen_messages(void *args) {
 
       buffer_capacity = buffer_length + (size_t)payload_size;
 
-      buffer = realloc(buffer, buffer_capacity + 1);
-      if (buffer == NULL) goto invalid_request;
+      char *tmp_buffer = realloc(buffer, buffer_capacity + 1);
+      if (tmp_buffer == NULL) goto invalid_request;
+
+      buffer = tmp_buffer;
     }
 
     memcpy(buffer + buffer_length, payload, (size_t)payload_size);
