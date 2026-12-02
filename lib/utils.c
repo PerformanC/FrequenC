@@ -206,6 +206,9 @@ int frequenc_parse_client_info(char *client_info, struct frequenc_client_info *r
 
   if (bot_name_result.start == 0 || bot_name_result.end == 0) return -1;
 
+  /* INFO: a bot name may itself contain parens, so it runs to the last one. */
+  bot_name_result.end = (int)(strrchr(client_info, ')') - client_info);
+
   result->name = frequenc_safe_malloc((size_t)(name_result.end - name_result.start) + 1);
   frequenc_fast_copy(client_info + name_result.start, result->name, (size_t)(name_result.end - name_result.start));
 
