@@ -12,15 +12,17 @@ jobs:
     steps:
     - name: Checkout Repository
       uses: actions/checkout@v4
+      with:
+        submodules: true
 
     - name: Install Dependencies
-      run: sudo apt-get install -y libssl-dev clang make
+      run: sudo apt-get update && sudo apt-get install -y cmake ninja-build g++ libssl-dev clang make
 
     - name: Build
       env:
         GITHUB_COMMIT_SHA: ${{ github.sha }}
         GITHUB_BRANCH: ${{ github.ref_name }}
-      run: CFLAGS="-D_POSIX_C_SOURCE=199309L -Iinclude -Iexternal -Isources -std=c99 -Ofast -march=native -static -Wl,--strip-all" make
+      run: make
 
     - name: Archive Build
       uses: actions/upload-artifact@v4

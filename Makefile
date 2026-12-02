@@ -82,13 +82,14 @@ $(OBJ_DIR)/%.o: codecs/%.c | $(OBJ_DIR)
 $(OBJ_DIR):
 	mkdir -p $@
 
+# INFO: We have to silence warnings for the vendored libraries because some have false positives with newer compilers. We don't want to fix those because they are not our code.
 $(DAVE_BUILD)/mlspp-install/lib/libmlspp.a:
-	cmake -S external/mlspp -B $(DAVE_BUILD)/mlspp -GNinja -DCMAKE_BUILD_TYPE=Release -Dnlohmann_json_DIR=$(CURDIR)/external/nlohmann -DMLS_CXX_NAMESPACE=mlspp -DDISABLE_GREASE=ON
+	cmake -S external/mlspp -B $(DAVE_BUILD)/mlspp -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-w -Dnlohmann_json_DIR=$(CURDIR)/external/nlohmann -DMLS_CXX_NAMESPACE=mlspp -DDISABLE_GREASE=ON
 	cmake --build $(DAVE_BUILD)/mlspp
 	cmake --install $(DAVE_BUILD)/mlspp --prefix $(DAVE_BUILD)/mlspp-install
 
 $(DAVE_BUILD)/libdave.a: $(DAVE_BUILD)/mlspp-install/lib/libmlspp.a
-	cmake -S external/libdave/cpp -B $(DAVE_BUILD)/dave -GNinja -DCMAKE_BUILD_TYPE=Release -Dnlohmann_json_DIR=$(CURDIR)/external/nlohmann -DMLSPP_DIR=$(CURDIR)/$(DAVE_BUILD)/mlspp-install/lib/cmake/mlspp
+	cmake -S external/libdave/cpp -B $(DAVE_BUILD)/dave -GNinja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CXX_FLAGS=-w -Dnlohmann_json_DIR=$(CURDIR)/external/nlohmann -DMLSPP_DIR=$(CURDIR)/$(DAVE_BUILD)/mlspp-install/lib/cmake/mlspp
 	cmake --build $(DAVE_BUILD)/dave --target libdave
 	cp $(DAVE_BUILD)/dave/libdave.a $@
 
