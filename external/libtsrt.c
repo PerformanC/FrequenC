@@ -5,72 +5,56 @@
 */
 
 #include <stdlib.h> // size_t, NULL
+#include <string.h> // strlen, strstr
 
 #include "libtstr.h"
 
+/* INFO: strstr finds the first match, so a match reaching past the limit means
+           no match is left within it. */
+static const char *_tstr_find(const char *str, const char *find, const char *limit) {
+  const char *found = strstr(str, find);
+
+  if (found == NULL) return NULL;
+  if (limit != NULL && found + strlen(find) > limit) return NULL;
+
+  return found;
+}
+
 void tstr_find_between(struct tstr_string_token *result, const char *str, const char *start, int start_index, const char *end, int len) {
+  const char *limit = NULL;
+  const char *found;
   int i = 0;
-  int j = 0;
 
   result->start = 0;
   result->end = 0;
 
-  if (start_index != 0) i = start_index;
-
-  do {
-    if (start == NULL) {
-      result->start = i;
-
-      goto loop;
-    }
-
-    if (str[i] == start[0]) {
-      while (1) {
-        if (str[i] != start[j]) {
-          j = 0;
-          result->start = 0;
-
-          break;
-        }
-
-        if (start[j + 1] == '\0') {
-          result->start = i + 1;
-          j = 0;
-
-          loop:
-
-          while (str[i] != '\0') {
-            if (end == NULL) {
-              result->end = ++i;
-
-              continue;
-            }
-
-            if (str[i] == end[j]) {
-              if (result->end == 0) result->end = i;
-              j++;
-
-              if (end[j] == '\0') return;
-            } else {
-              result->end = 0;
-              j = 0;
-            }
-
-            i++;
-          }
-
-          break;
-        }
-
-        i++;
-        j++;
-      }
-    }
-
+  while (i < start_index && str[i] != '\0') {
     i++;
-  } while (len == 0 ? str[i - 1] != '\0' : i < len);
+  }
 
-  if (result->end == 0 && str[i] == '\0') result->end = i;
+  if (len != 0) limit = str + len;
+
+  if (start != NULL) {
+    found = _tstr_find(str + i, start, limit);
+
+    if (found == NULL) return;
+
+    result->start = (int)(found - str) + (int)strlen(start);
+
+    /* INFO: The end delimiter may start on the start delimiter's last byte, which
+               is what lets a search for the same delimiter report its own position. */
+    i = result->start - 1;
+  } else result->start = i;
+
+  if (end == NULL) {
+    result->end = (int)strlen(str);
+
+    return;
+  }
+
+  found = _tstr_find(str + i, end, limit);
+
+  if (found != NULL) result->end = (int)(found - str);
 }
 
 void tstr_append(char *str, const char *append, size_t *length, int limiter) {
