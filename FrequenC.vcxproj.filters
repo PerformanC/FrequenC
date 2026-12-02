@@ -39,6 +39,9 @@
     <ClCompile Include="external\base64.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="external\dave.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="external\csocket-client.c">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -54,7 +57,13 @@
     <ClCompile Include="external\pcll.c">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="sources\playback.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="external\pdvoice.c">
+      <Filter>Source Files</Filter>
+    </ClCompile>
+    <ClCompile Include="external\rtp.c">
       <Filter>Source Files</Filter>
     </ClCompile>
     <ClCompile Include="external\pjsonb.c">
@@ -83,6 +92,9 @@
     <ClInclude Include="external\chash.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="external\dave.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="external\csocket-client.h">
       <Filter>Header Files</Filter>
     </ClInclude>
@@ -105,6 +117,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="external\pdvoice.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="external\rtp.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="external\pjsonb.h">
@@ -144,6 +159,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="include\websocket.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="sources\playback.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="sources\youtube.h">

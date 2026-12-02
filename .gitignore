@@ -19,6 +19,10 @@
 !tests/*
 !sources
 !sources/*
+!containers
+!containers/*
+!codecs
+!codecs/*
 !lib
 !lib/*
 !licenses
@@ -29,3 +33,8 @@
 !external/*
 !docs
 !docs/*
+
+!external/nlohmann
+!external/nlohmann/**/*
+
+build/

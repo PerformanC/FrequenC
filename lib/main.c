@@ -38,12 +38,22 @@ struct client_guild_vc_info {
   char *session_id;
   char *token;
   char *endpoint;
+  char *channel_id;
+};
+
+struct _main_event_target {
+  struct client_authorization *session;
+  char guild_id[20];
 };
 
 struct client_guild_information {
   unsigned long guild_id;
   struct client_guild_vc_info *vc_info;
   struct pdvoice *vc_connection;
+  struct _main_event_target *event_target;
+  char *queued_url;
+  size_t queued_url_len;
+  char *queued_track;
 };
 
 struct client_authorization {
@@ -56,6 +66,60 @@ struct client_authorization {
 
 static struct tablec_ht clients;
 static struct httpserver server;
+
+static int _main_send_event(void *user_data, char *json, size_t length) {
+  struct _main_event_target *target = user_data;
+
+  cthreads_mutex_lock(&target->session->mutex);
+
+  if (target->session->disconnected == false) {
+    struct frequenc_ws_message message = {
+      .client = target->session->client,
+      .opcode = 1,
+      .fin = true,
+      .buffer = json,
+      .payload_length = length
+    };
+
+    frequenc_send_ws_response(&message);
+  }
+
+  cthreads_mutex_unlock(&target->session->mutex);
+
+  return 0;
+}
+
+static void _main_carry_pending(struct client_guild_information *guild_info, struct pdvoice *connection) {
+  char *pending_url = NULL;
+  size_t pending_url_len = 0;
+  char *pending_track = NULL;
+
+  if (connection->mutex == NULL) return;
+  cthreads_mutex_lock(connection->mutex);
+
+  pending_url = connection->pending_url;
+  pending_url_len = connection->pending_url_len;
+  pending_track = connection->pending_track;
+  connection->pending_url = NULL;
+  connection->pending_url_len = 0;
+  connection->pending_track = NULL;
+  frequenc_unsafe_free(connection->pending_guild);
+  connection->pending_guild = NULL;
+
+  cthreads_mutex_unlock(connection->mutex);
+
+  if (pending_url != NULL) {
+    /* INFO: the queued play outlives the connection shell, Discord voice info
+               re-arrives for the same channel and the next connection resumes it. */
+    frequenc_unsafe_free(guild_info->queued_url);
+    frequenc_unsafe_free(guild_info->queued_track);
+    guild_info->queued_url = pending_url;
+    guild_info->queued_url_len = pending_url_len;
+    guild_info->queued_track = pending_track;
+  } else {
+    frequenc_unsafe_free(pending_track);
+  }
+}
 
 void callback(struct csocket_server_client *client, int socket_index, struct httpparser_request *request) {
   struct httpparser_header *authorization = httpparser_get_header(request, "authorization");
@@ -750,7 +814,17 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
     }
 
     char guild_id_str[19 + 1];
-    frequenc_fast_copy(request->path + guild_id.start, guild_id_str, (size_t)(guild_id.end - guild_id.start));
+    size_t guild_id_len = (size_t)(guild_id.end - guild_id.start);
+
+    if (guild_id_len > sizeof(guild_id_str) - 1) {
+      cthreads_mutex_unlock(&session->mutex);
+
+      printf("[main]: Guild ID too long.\n");
+
+      goto bad_request;
+    }
+
+    frequenc_fast_copy(request->path + guild_id.start, guild_id_str, guild_id_len);
 
     struct tablec_bucket *guild_bucket = tablec_get(&session->guilds, guild_id_str);
     struct client_guild_information *guild_info = NULL;
@@ -783,7 +857,9 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
       struct pjsonb json_response;
       pjsonb_init(&json_response, PJSONB_OBJECT);
 
-      if (guild_info->vc_info != NULL) {
+      /* INFO: no voice object while the gateway is down, the bot rejoins on !play. */
+      if (guild_info->vc_info != NULL && guild_info->vc_connection != NULL && guild_info->vc_connection->dead == 0 &&
+        (guild_info->vc_connection->ws_connected != 0 || guild_info->vc_connection->connecting != 0)) {
         pjsonb_enter_object(&json_response, "voice");
 
         pjsonb_set_string(&json_response, "token", guild_info->vc_info->token, strlen(guild_info->vc_info->token));
@@ -853,12 +929,18 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
 
       if (guild_info->vc_connection != NULL) {
         pdvoice_free(guild_info->vc_connection);
+        guild_info->vc_connection->dead = 2;
         frequenc_unsafe_free(guild_info->vc_connection->guild_id);
         frequenc_unsafe_free(guild_info->vc_connection->bot_id);
         frequenc_unsafe_free(guild_info->vc_connection);
 
         guild_info->vc_connection = NULL;
       }
+
+      frequenc_unsafe_free(guild_info->queued_url);
+      frequenc_unsafe_free(guild_info->queued_track);
+      guild_info->queued_url = NULL;
+      guild_info->queued_track = NULL;
 
       if (guild_info->vc_info != NULL) {
         frequenc_unsafe_free(guild_info->vc_info->token);
@@ -867,6 +949,12 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
         frequenc_unsafe_free(guild_info->vc_info);
 
         guild_info->vc_info = NULL;
+      }
+
+      if (guild_info->event_target != NULL) {
+        frequenc_unsafe_free(guild_info->event_target);
+
+        guild_info->event_target = NULL;
       }
 
       tablec_del(&session->guilds, guild_id_str);
@@ -901,6 +989,12 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
 
         guild_info = frequenc_safe_malloc(sizeof(struct client_guild_information));
         guild_info->guild_id = (size_t)strtol(guild_id_str, NULL, 10);
+        guild_info->vc_info = NULL;
+        guild_info->vc_connection = NULL;
+        guild_info->event_target = NULL;
+        guild_info->queued_url = NULL;
+        guild_info->queued_url_len = 0;
+        guild_info->queued_track = NULL;
 
         char *guild_id_str_alloced = frequenc_strdup(guild_id_str, 0);
 
@@ -945,43 +1039,54 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
       jsmnf_pair *voice = jsmnf_find(pairs, request->body, "voice", sizeof("voice") - 1);
 
       if (voice != NULL) {
+        /* INFO: channel_id may arrive before/after the Discord voice payload. */
+        jsmnf_pair *voice_channel = jsmnf_find(voice, request->body, "channel_id", sizeof("channel_id") - 1);
+
+        if (voice_channel != NULL) {
+          if (guild_info->vc_info == NULL) {
+            guild_info->vc_info = frequenc_safe_malloc(sizeof(struct client_guild_vc_info));
+            memset(guild_info->vc_info, 0, sizeof(struct client_guild_vc_info));
+          }
+          frequenc_unsafe_free(guild_info->vc_info->channel_id);
+          guild_info->vc_info->channel_id = frequenc_safe_malloc(voice_channel->v.len + 1);
+          frequenc_fast_copy(request->body + voice_channel->v.pos, guild_info->vc_info->channel_id, voice_channel->v.len);
+          if (guild_info->vc_connection != NULL && guild_info->vc_connection->dead == 0) pdvoice_update_channel(guild_info->vc_connection, guild_info->vc_info->channel_id);
+          printf("[main]: Voice channel received: %s.\n", guild_info->vc_info->channel_id);
+        }
+
         jsmnf_pair *token = jsmnf_find(voice, request->body, "token", sizeof("token") - 1);
-
-        if (token == NULL) {
-          cthreads_mutex_unlock(&session->mutex);
-
-          frequenc_unsafe_free(tokens);
-          frequenc_unsafe_free(pairs);
-
-          printf("[main]: No token field found.\n");
-
-          goto bad_request;
-        }
-
         jsmnf_pair *endpoint = jsmnf_find(voice, request->body, "endpoint", sizeof("endpoint") - 1);
-
-        if (endpoint == NULL) {
-          cthreads_mutex_unlock(&session->mutex);
-
-          frequenc_unsafe_free(tokens);
-          frequenc_unsafe_free(pairs);
-
-          printf("[main]: No endpoint field found.\n");
-
-          goto bad_request;
-        }
-
         jsmnf_pair *discord_session_id = jsmnf_find(voice, request->body, "session_id", sizeof("session_id") - 1);
 
-        if (discord_session_id == NULL) {
-          cthreads_mutex_unlock(&session->mutex);
-
+        if (token == NULL || endpoint == NULL || discord_session_id == NULL) {
           frequenc_unsafe_free(tokens);
           frequenc_unsafe_free(pairs);
 
-          printf("[main]: No session_id field found.\n");
+          if (voice_channel == NULL && (guild_info->vc_info == NULL || guild_info->vc_info->token == NULL)) {
+            cthreads_mutex_unlock(&session->mutex);
 
-          goto bad_request;
+            printf("[main]: No voice session fields found.\n");
+
+            goto bad_request;
+          }
+
+          cthreads_mutex_unlock(&session->mutex);
+
+          struct httpserver_response no_content = {
+            .client = client,
+            .status = 204,
+            .headers = (struct httpserver_header *) &(struct httpserver_header []) {
+              {
+                .key = "Content-Length",
+                .value = "0"
+              }
+            },
+            .headers_length = 1
+          };
+
+          httpserver_send_response(&no_content);
+
+          return;
         }
 
         char *voice_token = frequenc_safe_malloc(token->v.len + 1);
@@ -995,12 +1100,60 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
         frequenc_unsafe_free(tokens);
         frequenc_unsafe_free(pairs);
 
-        guild_info->vc_info = frequenc_safe_malloc(sizeof(struct client_guild_vc_info));
+        if (guild_info->vc_info == NULL) {
+          guild_info->vc_info = frequenc_safe_malloc(sizeof(struct client_guild_vc_info));
+          memset(guild_info->vc_info, 0, sizeof(struct client_guild_vc_info));
+        }
+        frequenc_unsafe_free(guild_info->vc_info->token);
+        frequenc_unsafe_free(guild_info->vc_info->endpoint);
+        frequenc_unsafe_free(guild_info->vc_info->session_id);
         guild_info->vc_info->token = voice_token;
         guild_info->vc_info->endpoint = voice_endpoint;
         guild_info->vc_info->session_id = voice_session_id;
 
         printf("[main]: Voice connection received.\n - Guild ID: %s\n - Token: %s\n - Endpoint: %s\n - Session ID: %s\n", guild_id_str, guild_info->vc_info->token, guild_info->vc_info->endpoint, guild_info->vc_info->session_id);
+
+        /* INFO: the bot echoes the same info on state and server updates, only
+                   replace when something actually changed or the old one died. */
+        if (guild_info->vc_connection != NULL && guild_info->vc_connection->dead == 0 &&
+          guild_info->vc_connection->ws_connection_info != NULL &&
+          guild_info->vc_connection->ws_connection_info->token != NULL &&
+          strcmp(guild_info->vc_connection->ws_connection_info->token, guild_info->vc_info->token) == 0 &&
+          guild_info->vc_connection->ws_connection_info->session_id != NULL &&
+          strcmp(guild_info->vc_connection->ws_connection_info->session_id, guild_info->vc_info->session_id) == 0 &&
+          guild_info->vc_connection->ws_connection_info->endpoint != NULL &&
+          strcmp(guild_info->vc_connection->ws_connection_info->endpoint, guild_info->vc_info->endpoint) == 0) {
+          printf("[main]: Voice info unchanged, keeping live connection.\n");
+
+          cthreads_mutex_unlock(&session->mutex);
+
+          struct httpserver_response same_response = {
+            .client = client,
+            .status = 204,
+            .headers = (struct httpserver_header *) &(struct httpserver_header []) {
+              {
+                .key = "Content-Length",
+                .value = "0"
+              }
+            },
+            .headers_length = 1
+          };
+
+          httpserver_send_response(&same_response);
+
+          return;
+        }
+
+        if (guild_info->vc_connection != NULL) {
+          /* INFO: only audio stops here, the retiring connection's own close
+                     handler tears the rest down so a live thread is never freed. */
+          _main_carry_pending(guild_info, guild_info->vc_connection);
+          pdvoice_stop(guild_info->vc_connection);
+          guild_info->vc_connection->dead = 1;
+          pdvoice_disconnect(guild_info->vc_connection);
+
+          guild_info->vc_connection = NULL;
+        }
 
         guild_info->vc_connection = frequenc_safe_malloc(sizeof(struct pdvoice));
         guild_info->vc_connection->bot_id = frequenc_strdup(session->user_id, 0);
@@ -1010,6 +1163,34 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
 
         pdvoice_update_state(guild_info->vc_connection, guild_info->vc_info->session_id);
         pdvoice_update_server(guild_info->vc_connection, guild_info->vc_info->endpoint, guild_info->vc_info->token);
+        if (guild_info->vc_info->channel_id != NULL) pdvoice_update_channel(guild_info->vc_connection, guild_info->vc_info->channel_id);
+
+        /* INFO: a play queued before voice existed moves into the connection here. */
+        if (guild_info->queued_track != NULL) {
+          printf("[main]: Starting queued play.\n");
+
+          if (guild_info->event_target == NULL) {
+            guild_info->event_target = frequenc_safe_malloc(sizeof(struct _main_event_target));
+            guild_info->event_target->session = session;
+            frequenc_fast_copy(guild_id_str, guild_info->event_target->guild_id, strlen(guild_id_str));
+          }
+
+          struct pdvoice_event_sender sender = {
+            .user_data = guild_info->event_target,
+            .send = _main_send_event
+          };
+
+          pdvoice_play(guild_info->vc_connection, guild_info->queued_url, guild_info->queued_url_len,
+            guild_id_str, guild_info->queued_track, &sender);
+
+          frequenc_unsafe_free(guild_info->queued_url);
+          frequenc_unsafe_free(guild_info->queued_track);
+          guild_info->queued_url = NULL;
+          guild_info->queued_url_len = 0;
+          guild_info->queued_track = NULL;
+        }
+
+        printf("[main]: Voice connection object ready, connecting.\n");
 
         cthreads_mutex_unlock(&session->mutex);
 
@@ -1035,10 +1216,48 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
       jsmnf_pair *track = jsmnf_find(pairs, request->body, "track", sizeof("track") - 1);
 
       if (track != NULL) {
+        jsmnf_pair *encoded = jsmnf_find(track, request->body, "encoded", sizeof("encoded") - 1);
+
+        if (encoded == NULL) {
+          cthreads_mutex_unlock(&session->mutex);
+
+          frequenc_unsafe_free(tokens);
+          frequenc_unsafe_free(pairs);
+
+          goto bad_request;
+        }
+
+        if (encoded->v.len == sizeof("null") - 1 && strncmp(request->body + encoded->v.pos, "null", sizeof("null") - 1) == 0) {
+          if (guild_info->vc_connection != NULL) pdvoice_stop(guild_info->vc_connection);
+
+          frequenc_unsafe_free(tokens);
+          frequenc_unsafe_free(pairs);
+
+          printf("[main]: Stopped playback.\n");
+
+          cthreads_mutex_unlock(&session->mutex);
+
+          struct httpserver_response stop_response = {
+            .client = client,
+            .status = 204,
+            .headers = (struct httpserver_header *) &(struct httpserver_header []) {
+              {
+                .key = "Content-Length",
+                .value = "0"
+              }
+            },
+            .headers_length = 1
+          };
+
+          httpserver_send_response(&stop_response);
+
+          return;
+        }
+
         struct frequenc_track_info decoded_track = { 0 };
         struct tstr_string encoded_track_str = {
-          .string = request->body + track->v.pos,
-          .length = track->v.len,
+          .string = request->body + encoded->v.pos,
+          .length = encoded->v.len,
           .allocated = false
         };
 
@@ -1053,6 +1272,8 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
 
         struct frequenc_audio_stream audio_stream = { 0 };
         if (frequenc_get_stream(&audio_stream, decoded_track) == -1) {
+          frequenc_free_track_info(&decoded_track);
+
           cthreads_mutex_unlock(&session->mutex);
 
           frequenc_unsafe_free(tokens);
@@ -1061,8 +1282,82 @@ void callback(struct csocket_server_client *client, int socket_index, struct htt
           goto bad_request;
         }
 
-        /* TODO: Play system is still not done */
-        printf("[main]: Track URL: %.*s\n", (int)audio_stream.url.length, audio_stream.url.string);
+        frequenc_free_track_info(&decoded_track);
+
+        if (guild_info->vc_connection == NULL || guild_info->vc_connection->dead != 0) {
+          if (guild_info->vc_info == NULL) {
+            printf("[main]: Cannot play, voice is not connected.\n");
+
+            frequenc_unsafe_free(audio_stream.url.string);
+            frequenc_unsafe_free(tokens);
+            frequenc_unsafe_free(pairs);
+
+            cthreads_mutex_unlock(&session->mutex);
+
+            goto bad_request;
+          }
+
+          /* INFO: the play arrived before Discord voice, it starts once voice is ready. */
+          printf("[main]: Voice is not connected yet, queuing play.\n");
+
+          frequenc_unsafe_free(guild_info->queued_url);
+          frequenc_unsafe_free(guild_info->queued_track);
+          guild_info->queued_url = audio_stream.url.string;
+          guild_info->queued_url_len = audio_stream.url.length;
+          guild_info->queued_track = frequenc_safe_malloc(encoded->v.len + 1);
+          frequenc_fast_copy(request->body + encoded->v.pos, guild_info->queued_track, encoded->v.len);
+
+          frequenc_unsafe_free(tokens);
+          frequenc_unsafe_free(pairs);
+
+          cthreads_mutex_unlock(&session->mutex);
+
+          struct httpserver_response queued_response = {
+            .client = client,
+            .status = 204,
+            .headers = (struct httpserver_header *) &(struct httpserver_header []) {
+              {
+                .key = "Content-Length",
+                .value = "0"
+              }
+            },
+            .headers_length = 1
+          };
+
+          httpserver_send_response(&queued_response);
+
+          return;
+        }
+
+        if (guild_info->event_target == NULL) {
+          guild_info->event_target = frequenc_safe_malloc(sizeof(struct _main_event_target));
+          guild_info->event_target->session = session;
+          frequenc_fast_copy(guild_id_str, guild_info->event_target->guild_id, strlen(guild_id_str));
+        }
+
+        char *encoded_str = frequenc_safe_malloc(encoded->v.len + 1);
+        frequenc_fast_copy(request->body + encoded->v.pos, encoded_str, encoded->v.len);
+
+        struct pdvoice_event_sender sender = {
+          .user_data = guild_info->event_target,
+          .send = _main_send_event
+        };
+
+        int play_status = pdvoice_play(guild_info->vc_connection, audio_stream.url.string, audio_stream.url.length,
+          guild_id_str, encoded_str, &sender);
+
+        frequenc_unsafe_free(encoded_str);
+        frequenc_unsafe_free(audio_stream.url.string);
+        frequenc_unsafe_free(tokens);
+        frequenc_unsafe_free(pairs);
+
+        if (play_status == -1) {
+          cthreads_mutex_unlock(&session->mutex);
+
+          goto bad_request;
+        }
+
+        printf("[main]: Playing track.\n");
 
         cthreads_mutex_unlock(&session->mutex);
 
@@ -1200,12 +1495,18 @@ void disconnect_callback(struct csocket_server_client *client, int socket_index)
 
     if (guild_info->vc_connection != NULL) {
       pdvoice_free(guild_info->vc_connection);
+      guild_info->vc_connection->dead = 2;
       frequenc_unsafe_free(guild_info->vc_connection->guild_id);
       frequenc_unsafe_free(guild_info->vc_connection->bot_id);
       frequenc_unsafe_free(guild_info->vc_connection);
 
       guild_info->vc_connection = NULL;
     }
+
+    frequenc_unsafe_free(guild_info->queued_url);
+    frequenc_unsafe_free(guild_info->queued_track);
+    guild_info->queued_url = NULL;
+    guild_info->queued_track = NULL;
 
     if (guild_info->vc_info != NULL) {
       frequenc_unsafe_free(guild_info->vc_info->token);
@@ -1214,6 +1515,12 @@ void disconnect_callback(struct csocket_server_client *client, int socket_index)
       frequenc_unsafe_free(guild_info->vc_info);
 
       guild_info->vc_info = NULL;
+    }
+
+    if (guild_info->event_target != NULL) {
+      frequenc_unsafe_free(guild_info->event_target);
+
+      guild_info->event_target = NULL;
     }
 
     frequenc_unsafe_free(bucket->key);
@@ -1255,12 +1562,18 @@ void handle_sig_int(int signal) {
 
       if (guild_info->vc_connection != NULL) {
         pdvoice_free(guild_info->vc_connection);
+        guild_info->vc_connection->dead = 2;
         frequenc_unsafe_free(guild_info->vc_connection->guild_id);
         frequenc_unsafe_free(guild_info->vc_connection->bot_id);
         frequenc_unsafe_free(guild_info->vc_connection);
 
         guild_info->vc_connection = NULL;
       }
+
+      frequenc_unsafe_free(guild_info->queued_url);
+      frequenc_unsafe_free(guild_info->queued_track);
+      guild_info->queued_url = NULL;
+      guild_info->queued_track = NULL;
 
       if (guild_info->vc_info != NULL) {
         frequenc_unsafe_free(guild_info->vc_info->token);
@@ -1269,6 +1582,12 @@ void handle_sig_int(int signal) {
         frequenc_unsafe_free(guild_info->vc_info);
 
         guild_info->vc_info = NULL;
+      }
+
+      if (guild_info->event_target != NULL) {
+        frequenc_unsafe_free(guild_info->event_target);
+
+        guild_info->event_target = NULL;
       }
 
       frequenc_unsafe_free(guild_bucket.key);
@@ -1296,6 +1615,11 @@ void handle_sig_int(int signal) {
 }
 
 int main(void) {
+  /* INFO: unbuffered so live logs reflect packet timing instead of flush batches. */
+  setvbuf(stdout, NULL, _IONBF, 0);
+  /* INFO: a dropping bot must not take the server with it. */
+  signal(SIGPIPE, SIG_IGN);
+
   #if HARDCODED_SESSION_ID
     printf("[main]: Hardcoded session id macro found. ONLY use this for development. Do not connect more than one client with this macro enabled.\n");
   #endif
